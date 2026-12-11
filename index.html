@@ -298,6 +298,8 @@ img{user-select:none;-webkit-user-drag:none}
 .net-banner{background:var(--redD);border-bottom:1px solid rgba(239,35,60,.3);padding:.5rem 1rem;font-size:11px;color:var(--red);text-align:center;display:none;flex-shrink:0}
 .net-banner.on{display:block}
 .net-banner.back{background:var(--grnD);border-color:rgba(6,214,160,.25);color:var(--grn)}
+.ai-toast{position:fixed;top:64px;left:50%;transform:translateX(-50%);max-width:92%;background:var(--ambD);border:1px solid rgba(255,214,10,.35);color:var(--amb);border-radius:99px;padding:.5rem 1rem;font-size:12px;font-weight:700;z-index:700;display:none;text-align:center;box-shadow:var(--sh)}
+.ai-toast.on{display:block}
 </style>
 </head>
 <body>
@@ -439,6 +441,7 @@ img{user-select:none;-webkit-user-drag:none}
   <!-- Grid -->
   <div class="grid-bar" id="grid-bar"></div>
   <!-- Camera PiP -->
+  <div class="ai-toast" id="ai-toast"></div>
   <div class="cam-pip" id="cam-pip">
     <video id="cam-vid" autoplay muted playsinline></video>
     <div class="cam-rec"><div class="cam-dot"></div><div class="cam-lbl">LIVE</div></div>
@@ -591,6 +594,28 @@ try {
 <!-- ══════════════════════════════════════
      QUESTION BANK
 ══════════════════════════════════════ -->
+<script type="module">
+// AI proctor engine — loaded lazily, only when a student enables the camera.
+const MP_VER  = "0.10.14";
+const MP_LIB  = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@" + MP_VER + "/+esm";
+const MP_WASM = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@" + MP_VER + "/wasm";
+const MP_MODEL = "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task";
+window._mpLoad = async function(){
+  if(window._landmarker) return window._landmarker;
+  const mod = await import(MP_LIB);
+  const vision = await mod.FilesetResolver.forVisionTasks(MP_WASM);
+  const make = function(delegate){
+    return mod.FaceLandmarker.createFromOptions(vision,{
+      baseOptions:{modelAssetPath:MP_MODEL, delegate:delegate},
+      runningMode:"VIDEO", numFaces:2
+    });
+  };
+  try{ window._landmarker = await make("GPU"); }
+  catch(e){ window._landmarker = await make("CPU"); }
+  return window._landmarker;
+};
+</script>
+
 <script>
 const QB = [
   {q:"A patient has an infectious agent established in the body but does not show any obvious symptoms. Which conclusion is most appropriate?",sc:true,opts:["The person definitely has a clinically apparent disease","The infectious agent has not established itself","The person may have an infection without obvious disease","The person cannot have an infection without disease"],ans:2},
@@ -625,6 +650,19 @@ const LECTURER_PASS  = '64818991';
 const AUTOSAVE_MS    = 7000;
 const CACHE_KEY      = 'eg_answers_cache';
 
+// ── AI PROCTOR (face / head / gaze) ──
+// Alerts are SOFT flags for the lecturer to review. They are saved with a
+// snapshot but do NOT count toward the 3-warning disqualification unless
+// you set AI_COUNTS_AS_STRIKE to true.
+const AI_COUNTS_AS_STRIKE = false;
+const AI_CHECK_MS      = 250;  // how often the camera frame is analysed
+const AI_HOLD_SECONDS  = 1.5;  // a violation must last this long before it fires
+const AI_COOLDOWN_SEC  = 15;   // min seconds before the same alert type fires again
+const AI_YAW_LIMIT     = 0.18; // head turned left/right (lower = stricter)
+const AI_PITCH_LIMIT   = 0.14; // head up/down
+const AI_GAZE_LIMIT    = 0.16; // eyes looking sideways
+const AI_BEEP          = true;
+
 // ── MICROPHONE MONITORING ──
 // No raw audio is ever recorded or stored — only a rolling loudness level
 // is checked locally, and only a violation FLAG is saved (same as the
@@ -658,6 +696,7 @@ let adminUnsub=null, allSess=[], curTab='live';
 let online=true;
 let examOpensAt=EXAM_OPENS_AT_DEFAULT, examWindowMs=LOGIN_WINDOW_MS_DEFAULT, windowLoaded=false;
 let retakeOnly=false;
+let aiFlags=[];
 
 /* ══════════════════════════════════════════
    THEME
@@ -913,7 +952,7 @@ function reqFS(){
 function shuffle(a){return [...a].sort(()=>Math.random()-.5)}
 
 function startExam(){
-  ans={}; t0=Date.now(); timeLeft=EXAM_DURATION;
+  ans={}; t0=Date.now(); timeLeft=EXAM_DURATION; aiFlags=[];
   active=true; done=false;
   try{
     var savedWarnsArr = JSON.parse(localStorage.getItem('eg_warns_arr_'+sId)||'[]');
@@ -984,7 +1023,7 @@ function setupCamera(){
   setTimeout(function(){ if(active && !done && stream) takeSnapshot(vid); }, 3000);
 }
 
-function takeSnapshot(vid){
+function takeSnapshot(vid, reason){
   if(!sessionId || !window._dbOK) return;
   if(!vid || vid.readyState < 2 || vid.videoWidth === 0){
     console.warn('Snapshot skipped — video not ready yet',
@@ -1004,6 +1043,7 @@ function takeSnapshot(vid){
       {
         ts:         window._sTS(),
         timeLabel:  snapTime,
+        reason:     reason||'',
         img:        dataUrl,
         studentId:  sId,
         studentName:sName
@@ -1044,6 +1084,7 @@ function showCameraBtn(){
         stream = s;
         setupCamera();
         setupMic(s);
+        setupAIProctor();
         btn.remove();
         if(window._dbOK && sessionId){
           window._setDoc(
@@ -1115,6 +1156,113 @@ function setupMic(mediaStream){
   }catch(e){
     console.warn('Mic monitoring setup failed:', e);
   }
+}
+
+/* ══════════════════════════════════════════
+   AI PROCTOR — runs entirely in the student's browser.
+   Detects: no face, multiple people, head turned left/right,
+   head up/down, eyes looking sideways. Nothing but a flag +
+   small snapshot is saved. Treat alerts as hints, not proof.
+══════════════════════════════════════════ */
+function aiToast(msg){
+  var t=document.getElementById('ai-toast');
+  if(!t) return;
+  t.textContent='🤖 '+msg;
+  t.classList.add('on');
+  clearTimeout(window._aiToastT);
+  window._aiToastT=setTimeout(function(){ t.classList.remove('on'); }, 5000);
+}
+
+function aiBeep(){
+  if(!AI_BEEP) return;
+  try{
+    var AC = window.AudioContext || window.webkitAudioContext;
+    if(!AC) return;
+    if(!window._beepCtx) window._beepCtx = new AC();
+    var c = window._beepCtx, o = c.createOscillator(), g = c.createGain();
+    o.type='sine'; o.frequency.value=880; g.gain.value=0.08;
+    o.connect(g); g.connect(c.destination);
+    o.start(); o.stop(c.currentTime+0.25);
+  }catch(e){}
+}
+
+function aiRaise(type, vid){
+  var entry={msg:type, time:new Date().toLocaleTimeString(), ts:Date.now()};
+  aiFlags.push(entry);
+  aiToast(type+' — please look at your screen.');
+  aiBeep();
+  try{ takeSnapshot(vid, type); }catch(e){}
+  if(window._dbOK && sessionId){
+    window._setDoc(window._doc(window._db,'exam_sessions',sessionId),
+      {aiFlags:aiFlags, aiFlagCount:aiFlags.length},{merge:true}).catch(function(){});
+  }
+  if(AI_COUNTS_AS_STRIKE) flag('AI: '+type);
+}
+
+async function setupAIProctor(){
+  var vid = document.getElementById('cam-vid');
+  var landmarker;
+  try{
+    aiToast('Starting AI monitor…');
+    landmarker = await window._mpLoad();
+  }catch(e){
+    console.warn('AI proctor could not load (exam continues normally):', e);
+    aiToast('AI monitor unavailable on this device — exam continues.');
+    return;
+  }
+  var calib=[], base=null, pending=null, lastFired={};
+
+  function metrics(lm){
+    var nose=lm[1], L=lm[234], R=lm[454], top=lm[10], chin=lm[152];
+    var yaw  = (nose.x-(L.x+R.x)/2)/Math.max(R.x-L.x,1e-4);
+    var pitch= (nose.y-(top.y+chin.y)/2)/Math.max(chin.y-top.y,1e-4);
+    var gaze=0;
+    if(lm.length>473){
+      var r1=(lm[468].x-lm[33].x)/Math.max(lm[133].x-lm[33].x,1e-4);
+      var r2=(lm[473].x-lm[362].x)/Math.max(lm[263].x-lm[362].x,1e-4);
+      gaze=(r1+r2)/2-0.5;
+    }
+    return {yaw:yaw,pitch:pitch,gaze:gaze};
+  }
+
+  window._aiTimer = setInterval(function(){
+    if(!active || done || !stream){ return; }
+    if(vid.readyState<2 || vid.videoWidth===0) return;
+    var res;
+    try{ res = landmarker.detectForVideo(vid, performance.now()); }catch(e){ return; }
+    var faces = (res && res.faceLandmarks) ? res.faceLandmarks : [];
+    var violation=null;
+
+    if(faces.length===0){ violation='No face in frame'; }
+    else if(faces.length>1){ violation='Multiple people in frame'; }
+    else{
+      var m=metrics(faces[0]);
+      if(!base){
+        calib.push(m);
+        if(calib.length>=8){
+          base={yaw:0,pitch:0,gaze:0};
+          calib.forEach(function(c){ base.yaw+=c.yaw/calib.length; base.pitch+=c.pitch/calib.length; base.gaze+=c.gaze/calib.length; });
+          aiToast('AI monitor ready — keep your face in view.');
+        }
+        return;
+      }
+      if(Math.abs(m.yaw-base.yaw)>AI_YAW_LIMIT)        violation='Head turned left / right';
+      else if(Math.abs(m.pitch-base.pitch)>AI_PITCH_LIMIT) violation='Head up / down';
+      else if(Math.abs(m.gaze-base.gaze)>AI_GAZE_LIMIT)    violation='Eyes looking sideways';
+    }
+
+    var now=Date.now();
+    if(!violation){ pending=null; return; }
+    if(!pending || pending.type!==violation){ pending={type:violation, since:now}; return; }
+    if((now-pending.since)/1000 >= AI_HOLD_SECONDS){
+      var last=lastFired[violation]||0;
+      if((now-last)/1000 >= AI_COOLDOWN_SEC){
+        lastFired[violation]=now;
+        aiRaise(violation, vid);
+      }
+      pending=null;
+    }
+  }, AI_CHECK_MS);
 }
 
 /* ══════════════════════════════════════════
@@ -1425,6 +1573,7 @@ function persistNow(auto, status){
     flagCount:wCount, flags:warns,
     answers:ans,
     answerLog:answerLog,
+    aiFlags:aiFlags, aiFlagCount:aiFlags.length,
     cameraUsed: stream!==null,
     autoSubmit:auto, submittedAt:window._sTS(), endedAt:window._sTS()
   };
@@ -1515,7 +1664,7 @@ function forceOut(){
 ══════════════════════════════════════════ */
 function cleanup(){
   clearInterval(timerInt); clearInterval(saveInt); clearInterval(window._devTimer);
-  clearInterval(window._snapTimer); clearInterval(window._micTimer);
+  clearInterval(window._snapTimer); clearInterval(window._micTimer); clearInterval(window._aiTimer);
   if(window._audioCtx){ try{ window._audioCtx.close(); }catch(e){} window._audioCtx=null; }
   rmListeners();
   if(stream){stream.getTracks().forEach(function(t){t.stop();}); stream=null;}
@@ -1725,6 +1874,8 @@ function tabResults(body){
         +'<span>'+(s.cameraUsed?'📷 Camera ON':'📷 No camera')+'</span>'
         +'<span>·</span>'
         +'<span>'+(s.micUsed?'🎙️ Mic ON':'🎙️ No mic')+'</span>'
+        +'<span>·</span>'
+        +'<span>🤖 AI alerts: '+(s.aiFlags?s.aiFlags.length:0)+'</span>'
         +(s.autoSubmit?'<span>·</span><span style="color:var(--amb)">Auto-submitted</span>':'')
       +'</div>'
 
@@ -1853,6 +2004,7 @@ function loadSnaps(btn){
           +'border-radius:6px;border:1px solid var(--brd);display:block">'
           +'<div style="font-size:9px;color:var(--txt3);font-family:var(--fm);margin-top:2px">'
           +(dat.timeLabel||'')+'</div>'
+          +(dat.reason?'<div style="font-size:9px;color:var(--amb);max-width:100px">🤖 '+dat.reason+'</div>':'')
           +'</div>';
       });
       imgs+='</div>';
@@ -1876,10 +2028,20 @@ function loadSnaps(btn){
 
 function tabFlags(body){
   document.getElementById('flag-badge').style.display='none';
-  const flagged=allSess.filter(s=>s.flagCount>0);
+  const flagged=allSess.filter(s=>s.flagCount>0 || (s.aiFlags&&s.aiFlags.length));
   if(!flagged.length){body.innerHTML='<div class="empty-st">✓ No flags raised yet.</div>';return;}
   let h='';
   flagged.forEach(s=>{
+    (s.aiFlags||[]).forEach(f=>{
+      h+=`<div class="al-card">
+        <div class="al-ic" style="background:var(--ambD)">🤖</div>
+        <div style="flex:1">
+          <div class="al-name">${s.studentName||s.studentId} <span style="font-size:9px;color:var(--amb)">AI alert · review only</span></div>
+          <div class="al-msg">${f.msg}</div>
+          <div class="al-t">${f.time}</div>
+        </div>
+      </div>`;
+    });
     (s.flags||[]).forEach(f=>{
       h+=`<div class="al-card">
         <div class="al-ic" style="background:var(--redD)">🚨</div>
@@ -2017,7 +2179,7 @@ async function doSaveSettings(){
 }
 
 function updFlagBadge(){
-  const t=allSess.reduce((a,s)=>a+(s.flagCount||0),0);
+  const t=allSess.reduce((a,s)=>a+(s.flagCount||0)+(s.aiFlags?s.aiFlags.length:0),0);
   const b=document.getElementById('flag-badge');
   if(t>0){b.textContent=t;b.style.display='inline';}
 }
